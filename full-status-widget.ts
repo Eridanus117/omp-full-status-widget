@@ -14,18 +14,10 @@ interface Usage {
   cost?: unknown;
 }
 
-interface SessionEntry {
-  type?: string;
-  kind?: string;
-  role?: string;
-  usage?: Usage;
-  message?: { usage?: Usage };
-  usage?: Usage;
-}
-
 interface SessionManager {
   getSessionId?(): string;
-  getEntries(): readonly SessionEntry[];
+  getEntries(): readonly unknown[];
+  getEntriesView?(): readonly unknown[];
   getSessionName(): string | undefined;
 }
 
@@ -105,29 +97,50 @@ interface RuntimeState {
 
 
 function formatCount(value: number): string {
+  if (!Number.isFinite(value)) return "n/a";
   if (value < 1_000) return String(value);
   if (value < 1_000_000) return `${(value / 1_000).toFixed(1)}k`;
   return `${(value / 1_000_000).toFixed(1)}m`;
 }
 
-function finiteNumber(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value !== "string" || value.trim() === "") return undefined;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
+function nonNegativeNumber(value: unknown): number | undefined {
+  const parsed = typeof value === "string" && value.trim() ? Number(value) : value;
+  return typeof parsed === "number" && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function integerCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
 function usageCost(value: unknown): number | undefined {
-  if (isRecord(value)) return finiteNumber(value.total);
-  return finiteNumber(value);
+  return nonNegativeNumber(isRecord(value) ? value.total : value);
+}
+
+function formatCost(value: number | null | undefined, digits: number): string {
+  return value != null && Number.isFinite(value) ? value.toFixed(digits) : "n/a";
 }
 
 function formatDuration(milliseconds: number): string {
-  const elapsed = Math.floor(milliseconds / 1_000);
+  const elapsed = Math.floor((nonNegativeNumber(milliseconds) ?? 0) / 1_000);
   return `${String(Math.floor(elapsed / 3_600)).padStart(2, "0")}:${String(Math.floor(elapsed / 60) % 60).padStart(2, "0")}:${String(elapsed % 60).padStart(2, "0")}`;
 }
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const MAX_TEXT_LENGTH = 4_096;
+
+function displayText(value: unknown, fallback = ""): string {
+  if (typeof value !== "string") return fallback;
+  const clipped = value.length > MAX_TEXT_LENGTH;
+  let suffix = value;
+  if (clipped) {
+    suffix = value.slice(-MAX_TEXT_LENGTH - 1);
+    // The first cluster may have started before the slice.
+    const first = graphemes.segment(suffix).containing(0);
+    suffix = suffix.slice(first?.segment.length ?? 0);
+  }
+  const clean = Bun.stripANSI(suffix.toWellFormed()).replace(/[\r\n\t]+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, "");
+  return clipped ? `…${clean}` : clean || fallback;
+}
 
 function abbreviate(value: string, maximumLength: number): string {
   if (Bun.stringWidth(value) <= maximumLength) return value;
@@ -145,10 +158,10 @@ function abbreviate(value: string, maximumLength: number): string {
 
 function addUsage(total: UsageTotal, usage: Usage | undefined): void {
   if (!usage) return;
-  const input = finiteNumber(usage.input);
-  const output = finiteNumber(usage.output);
-  const cacheRead = finiteNumber(usage.cacheRead);
-  const cacheWrite = finiteNumber(usage.cacheWrite);
+  const input = nonNegativeNumber(usage.input);
+  const output = nonNegativeNumber(usage.output);
+  const cacheRead = nonNegativeNumber(usage.cacheRead);
+  const cacheWrite = nonNegativeNumber(usage.cacheWrite);
   const cost = usageCost(usage.cost);
   total.input += input ?? 0;
   total.output += output ?? 0;
@@ -166,28 +179,39 @@ interface SessionCounts {
   warmCost: number | undefined;
 }
 
-export function collectCounts(sessionManager: SessionManager): SessionCounts {
-  const counts: SessionCounts = { user: 0, assistant: 0, compactions: 0, toolCalls: 0, warmCost: undefined };
-  for (const entry of sessionManager.getEntries()) {
+interface SessionStats {
+  counts: SessionCounts;
+  usage: UsageTotal;
+}
+
+function collectSessionStats(entries: readonly unknown[], start = 0, stats: SessionStats = {
+  counts: { user: 0, assistant: 0, compactions: 0, toolCalls: 0, warmCost: undefined },
+  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: undefined },
+}) {
+  const { counts, usage } = stats;
+  for (let index = start; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (!isRecord(entry)) continue;
+    const { message: rawMessage, usage: rawUsage } = entry;
+    const message = isRecord(rawMessage) ? rawMessage : undefined;
+    const entryUsage = isRecord(rawUsage) ? rawUsage : undefined;
+    addUsage(usage, isRecord(message?.usage) ? message.usage : entryUsage);
     if (entry.type === "compaction") counts.compactions += 1;
     if (entry.type === "usage" && entry.kind === "cache_warm") {
-      const cost = usageCost(entry.usage?.cost);
+      const cost = usageCost(entryUsage?.cost);
       if (cost !== undefined) counts.warmCost = (counts.warmCost ?? 0) + cost;
     }
-    const role = entry.message?.role;
+    const role = message?.role;
     if (role === "user") counts.user += 1;
     else if (role === "assistant") counts.assistant += 1;
     else if (role === "toolResult") counts.toolCalls += 1;
   }
-  return counts;
+  return stats;
 }
 
-function collectUsage(sessionManager: SessionManager): UsageTotal {
-  const total: UsageTotal = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: undefined };
-  for (const entry of sessionManager.getEntries()) {
-    addUsage(total, entry.message?.usage ?? entry.usage);
-  }
-  return total;
+export function collectCounts(sessionManager: SessionManager): SessionCounts {
+  const entries = sessionManager.getEntries();
+  return collectSessionStats(Array.isArray(entries) ? entries : []).counts;
 }
 
 interface Segment {
@@ -199,9 +223,13 @@ interface Segment {
 
 const SEGMENT_SEPARATOR = " | ";
 
+function columnLimit(width: number): number {
+  return Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 1;
+}
+
 /** Greedy pack of `label:text` segments into rows no wider than `width`. */
 export function packSegments(segments: readonly Segment[], width: number): Segment[][] {
-  const limit = Math.max(1, Math.floor(width));
+  const limit = columnLimit(width);
   const rows: Segment[][] = [];
   let row: Segment[] = [];
   let rowWidth = 0;
@@ -237,7 +265,22 @@ export function packSegments(segments: readonly Segment[], width: number): Segme
 }
 
 function wrapLine(line: string, width: number): string[] {
-  return Bun.wrapAnsi(line, Math.max(1, width), { hard: true }).split("\n");
+  const lines: string[] = [];
+  let current = "";
+  let columns = 0;
+  for (const { segment } of graphemes.segment(line)) {
+    const segmentWidth = Bun.stringWidth(segment);
+    const nextWidth = segmentWidth > width ? 1 : segmentWidth;
+    if (columns + nextWidth > width) {
+      lines.push(current);
+      current = "";
+      columns = 0;
+    }
+    current += segmentWidth > width ? "…" : segment;
+    columns += nextWidth;
+  }
+  lines.push(current);
+  return lines;
 }
 
 function unrefTimer(timer: unknown): void {
@@ -246,33 +289,37 @@ function unrefTimer(timer: unknown): void {
   }
 }
 
-async function readGitState(cwd: string): Promise<GitState | undefined> {
+async function readGitState(cwd: string, signal: AbortSignal): Promise<GitState | undefined> {
   try {
-    const child = Bun.spawn(["git", "status", "--porcelain=v1", "--branch"], {
+    const child = Bun.spawn(["git", "--no-optional-locks", "status", "--porcelain=v2", "--branch"], {
       cwd,
+      signal,
+      timeout: 10_000,
+      killSignal: "SIGKILL",
       stdout: "pipe",
       stderr: "ignore",
     });
-    const output = await new Response(child.stdout).text();
-    if (await child.exited !== 0) return undefined;
+    const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    if (exitCode !== 0) return undefined;
 
     const state: GitState = { branch: undefined, ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0 };
+    let branchHead: string | undefined;
     for (const line of output.split(/\r?\n/)) {
-      if (line.startsWith("## ")) {
-        const branchInfo = line.slice(3);
-        const branch = branchInfo.split("...")[0]?.trim();
-        state.branch = branch && !branch.startsWith("HEAD") ? branch : undefined;
-        const ahead = branchInfo.match(/ahead (\d+)/);
-        const behind = branchInfo.match(/behind (\d+)/);
-        state.ahead = ahead ? Number(ahead[1]) : 0;
-        state.behind = behind ? Number(behind[1]) : 0;
-      } else if (line.startsWith("??")) {
+      if (line.startsWith("# branch.head ")) {
+        branchHead = line.slice("# branch.head ".length);
+      } else if (line.startsWith("# branch.ab ")) {
+        const counts = /^# branch\.ab \+(\d+) -(\d+)$/.exec(line);
+        state.ahead = integerCount(Number(counts?.[1])) ?? 0;
+        state.behind = integerCount(Number(counts?.[2])) ?? 0;
+      } else if (line.startsWith("? ")) {
         state.untracked += 1;
-      } else if (line.length >= 2) {
-        if (line[0] !== " ") state.staged += 1;
-        if (line[1] !== " ") state.unstaged += 1;
+      } else if (/^[12u] [MTADRCU.]{2} /.test(line)) {
+        if (line[2] !== ".") state.staged += 1;
+        if (line[3] !== ".") state.unstaged += 1;
       }
     }
+    if (!branchHead) return undefined;
+    state.branch = branchHead === "(detached)" ? undefined : branchHead;
     return state;
   } catch {
     return undefined;
@@ -282,7 +329,7 @@ async function readGitState(cwd: string): Promise<GitState | undefined> {
 function formatGitState(state: GitState | undefined, branchMaximumLength: number): string {
   if (!state) return "n/a";
   const sync = `${state.ahead > 0 ? ` ↑${state.ahead}` : ""}${state.behind > 0 ? ` ↓${state.behind}` : ""}`;
-  return `${abbreviate(state.branch ?? "detached", branchMaximumLength)}${sync} +${state.staged} ~${state.unstaged} ?${state.untracked}`;
+  return `${abbreviate(displayText(state.branch, "detached"), branchMaximumLength)}${sync} +${state.staged} ~${state.unstaged} ?${state.untracked}`;
 }
 
 /** Active/paused plan, goal, vibe, loop modes as `plan+goal`; empty when inactive. */
@@ -299,15 +346,21 @@ export function formatModes(state: unknown): string {
 
 function formatServiceTiers(value: unknown): string {
   if (!isRecord(value)) return "n/a";
-  const tiers = Object.entries(value)
-    .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0)
-    .map(([family, tier]) => `${family}=${tier}`);
-  return tiers.length > 0 ? tiers.join(",") : "n/a";
+  let tiers = "";
+  for (const family in value) {
+    if (!Object.hasOwn(value, family)) continue;
+    const tier = displayText(value[family]).trim();
+    const name = displayText(family).trim();
+    if (!name || !tier) continue;
+    tiers += `${tiers ? "," : ""}${name}=${tier}`;
+    if (tiers.length > MAX_TEXT_LENGTH) return displayText(tiers);
+  }
+  return tiers || "n/a";
 }
 
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object";
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function isFunction(value: unknown): value is (...args: unknown[]) => unknown {
@@ -315,17 +368,21 @@ function isFunction(value: unknown): value is (...args: unknown[]) => unknown {
 }
 
 function themeIcon(theme: Theme, name: string, fallback: string): string {
-  const icon = theme.icon[name];
-  return typeof icon === "string" && icon ? icon : fallback;
+  return displayText(theme.icon[name], fallback);
 }
 
 function resolveTheme(value: unknown): Theme {
   if (isRecord(value) && isFunction(value.fg)) {
+    const fg = value.fg;
     const icons = isRecord(value.icon) ? value.icon : {};
     return {
       fg: (color, text) => {
-        const rendered = value.fg.call(value, color, text);
-        return typeof rendered === "string" ? rendered : text;
+        try {
+          const rendered = fg.call(value, color, text);
+          return typeof rendered === "string" && rendered ? rendered : text;
+        } catch {
+          return text;
+        }
       },
       icon: icons,
     };
@@ -379,6 +436,8 @@ const SEGMENT_STYLES: Record<string, SegmentStyle> = {
 };
 
 export class FullStatusWidget implements Widget {
+  private history?: { entries: readonly unknown[]; length: number; stats: SessionStats };
+
   constructor(
     private readonly context: ExtensionContext,
     private readonly thinkingLevel: () => string | undefined,
@@ -390,71 +449,89 @@ export class FullStatusWidget implements Widget {
     private readonly theme: Theme,
   ) {}
 
-  private segmentStyle(label: string): SegmentStyle | undefined {
-    return SEGMENT_STYLES[label];
+  private sessionStats() {
+    const manager = this.context.sessionManager;
+    const view = manager.getEntriesView?.();
+    if (!Array.isArray(view)) {
+      const entries = manager.getEntries();
+      const list = Array.isArray(entries) ? entries : [];
+      this.history = undefined;
+      return { ...collectSessionStats(list), length: list.length };
+    }
+    // OMP appends to its live view and replaces the array when rewriting history.
+    const previous = this.history;
+    const stats = previous?.entries === view && previous.length <= view.length
+      ? collectSessionStats(view, previous.length, previous.stats)
+      : collectSessionStats(view);
+    this.history = { entries: view, length: view.length, stats };
+    return { ...stats, length: view.length };
   }
 
   render(width: number): string[] {
+    width = columnLimit(width);
     const now = Date.now();
     const contextUsage = this.context.getContextUsage();
-    const usage = collectUsage(this.context.sessionManager);
-    const sessionName = this.context.sessionManager.getSessionName() ?? "unnamed";
-    const model = [this.context.model?.provider, this.context.model?.id].filter(Boolean).join("/") || "unknown";
-    const elapsedMilliseconds = now - this.startedAt;
+    const { counts, usage, length } = this.sessionStats();
+    const sessionName = displayText(this.context.sessionManager.getSessionName(), "unnamed");
+    const model = [displayText(this.context.model?.provider), displayText(this.context.model?.id)].filter(Boolean).join("/") || "unknown";
+    const elapsedMilliseconds = nonNegativeNumber(now - this.startedAt) ?? 0;
     const elapsedSeconds = Math.max(1, Math.floor(elapsedMilliseconds / 1_000));
     const cacheTotal = usage.input + usage.cacheRead;
-    const cacheHit = cacheTotal === 0 ? "n/a" : `${(usage.cacheRead / cacheTotal * 100).toFixed(1)}%`;
-    const contextTokens = finiteNumber(contextUsage?.tokens);
-    const contextWindow = finiteNumber(contextUsage?.contextWindow);
+    const cacheHit = cacheTotal > 0 && Number.isFinite(cacheTotal) ? `${(usage.cacheRead / cacheTotal * 100).toFixed(1)}%` : "n/a";
+    const contextTokens = nonNegativeNumber(contextUsage?.tokens);
+    const contextWindow = nonNegativeNumber(contextUsage?.contextWindow);
+    const contextPercent = nonNegativeNumber(contextUsage?.percent);
     const contextLeft = contextTokens !== undefined && contextWindow !== undefined
       ? Math.max(0, contextWindow - contextTokens)
       : undefined;
-    const contextText = contextUsage?.percent == null || contextWindow == null
+    const contextText = contextPercent === undefined || !contextWindow
       ? "n/a"
-      : `${contextUsage.percent.toFixed(1)}% · ${contextTokens === undefined ? "?" : `${formatCount(contextTokens)}/`}${formatCount(contextWindow)} · ${contextLeft === undefined ? "?" : formatCount(contextLeft)} left`;
-    const costText = usage.cost == null ? "n/a" : usage.cost.toFixed(3);
+      : `${contextPercent.toFixed(1)}% · ${contextTokens === undefined ? "?" : formatCount(contextTokens)}/${formatCount(contextWindow)} · ${contextLeft === undefined ? "?" : formatCount(contextLeft)} left`;
+    const costText = formatCost(usage.cost, 3);
     const valueWidth = Math.max(12, Math.floor(width * 0.45));
-    const thinkingText = abbreviate(this.thinkingLevel() ?? "default", 12);
-    const modelText = abbreviate(model, Math.max(12, width - thinkingText.length - 24));
-    const workspaceText = abbreviate(this.context.cwd, valueWidth);
+    const thinkingText = abbreviate(displayText(this.thinkingLevel(), "default"), 12);
+    const modelText = abbreviate(model, Math.max(12, width - Bun.stringWidth(thinkingText) - 24));
+    const workspaceText = abbreviate(displayText(this.context.cwd, "n/a"), valueWidth);
     const gitText = formatGitState(this.gitState(), valueWidth);
     const sessionText = abbreviate(sessionName, valueWidth);
-    const sessionId = this.context.sessionManager.getSessionId?.()?.slice(0, 6) ?? "n/a";
+    const id = this.context.sessionManager.getSessionId?.();
+    const sessionId = displayText(typeof id === "string" ? id.slice(0, 6) : undefined, "n/a");
     const reviewText = this.context.getPendingPlanReview?.() ? "open" : "none";
     const runtime = this.runtimeState;
-    const counts = collectCounts(this.context.sessionManager);
     const messagesText = `${counts.user}/${counts.assistant}`;
     const billedTokens = usage.input + usage.output;
     const averageTurnTokens = runtime.turnIndex > 0 ? formatCount(Math.round(billedTokens / runtime.turnIndex)) : "n/a";
     const averageTurnTime = runtime.turnIndex > 0 ? formatDuration(elapsedMilliseconds / runtime.turnIndex) : "n/a";
-    const warmText = counts.warmCost === undefined ? "n/a" : counts.warmCost.toFixed(3);
+    const warmText = formatCost(counts.warmCost, 3);
     const costPerTurn = usage.cost != null && runtime.turnIndex > 0
-      ? (usage.cost / runtime.turnIndex).toFixed(3)
+      ? formatCost(usage.cost / runtime.turnIndex, 3)
       : "n/a";
-    const burnRate = usage.cost != null && elapsedMilliseconds >= 60_000
-      ? `${(usage.cost / (elapsedMilliseconds / 3_600_000)).toFixed(2)}/h`
-      : "n/a";
+    const hourlyCost = usage.cost != null && elapsedMilliseconds >= 60_000
+      ? usage.cost / (elapsedMilliseconds / 3_600_000) : undefined;
+    const burnRate = hourlyCost !== undefined && Number.isFinite(hourlyCost) ? `${formatCost(hourlyCost, 2)}/h` : "n/a";
     const stateAge = formatDuration(now - runtime.statusSince);
     const stateText = runtime.status === "retrying" && runtime.retryAttempt !== undefined && runtime.retryMaxAttempts !== undefined
       ? `retry ${runtime.retryAttempt}/${runtime.retryMaxAttempts} · ${stateAge}`
       : `${runtime.status} · ${stateAge}`;
     const toolText = runtime.toolName
-      ? `${abbreviate(runtime.toolName, Math.max(16, Math.floor(width * 0.15)))} · ${formatDuration(now - (runtime.toolStartedAt ?? now))}`
+      ? `${abbreviate(displayText(runtime.toolName, "unknown"), Math.max(16, Math.floor(width * 0.15)))} · ${formatDuration(now - (runtime.toolStartedAt ?? now))}`
       : "n/a";
     const snapshot = this.context.getAsyncJobSnapshot?.();
-    const jobsText = snapshot
-      ? `${snapshot.running?.length ?? 0} running · ${snapshot.recent?.length ?? 0} recent${snapshot.delivery?.queued ? ` · ${snapshot.delivery.queued} queued` : ""}`
+    const queued = integerCount(snapshot?.delivery?.queued);
+    const jobsText = isRecord(snapshot)
+      ? `${Array.isArray(snapshot.running) ? snapshot.running.length : 0} running · ${Array.isArray(snapshot.recent) ? snapshot.recent.length : 0} recent${queued ? ` · ${queued} queued` : ""}`
       : "n/a";
     const pendingText = this.context.hasPendingMessages?.() ? "yes" : "no";
-    const modesText = formatModes(this.context.sessionModes?.getState());
+    const modes = this.context.sessionModes;
+    const modesText = formatModes(typeof modes?.getState === "function" ? modes.getState() : undefined);
     const agent = this.context.agent;
-    const agentText = agent?.kind === "sub" ? abbreviate(agent.name || "sub", 16) : "";
+    const agentText = agent?.kind === "sub" ? abbreviate(displayText(agent.name, "sub"), 16) : "";
     const activeTools = this.activeTools?.();
     // Segments flow instead of living in fixed rows: the same reading order,
     // packed to the terminal width, so a wide terminal uses fewer rows and a
     // narrow one wraps rather than dropping fields.
     const segment = (label: string, text: string): Segment => {
-      const style = this.segmentStyle(label);
+      const style = SEGMENT_STYLES[label];
       const icon = style ? themeIcon(this.theme, style.icon, style.fallback) : "";
       return { label, text, rendered: icon ? `${icon} ${label}:${text}` : `${label}:${text}` };
     };
@@ -478,7 +555,7 @@ export class FullStatusWidget implements Widget {
         segment("Sid", sessionId),
         segment("Turns", String(runtime.turnIndex)),
         segment("Msgs", messagesText),
-        segment("Entries", String(this.context.sessionManager.getEntries().length)),
+        segment("Entries", String(length)),
         segment("Context", contextText),
       ],
       [
@@ -494,7 +571,7 @@ export class FullStatusWidget implements Widget {
       [
         segment("Tool", toolText),
         segment("Jobs", jobsText),
-        segment("Tools", String(activeTools?.length ?? "n/a")),
+        segment("Tools", Array.isArray(activeTools) ? String(activeTools.length) : "n/a"),
         segment("Calls", String(counts.toolCalls)),
         segment("Compactions", String(counts.compactions)),
         segment("Pending", pendingText),
@@ -509,24 +586,20 @@ export class FullStatusWidget implements Widget {
         segment("Clock", new Date().toLocaleTimeString()),
       ],
     ];
-    return groups
-      .flatMap(group => packSegments(group, width))
-      .map(line => line
-        .map(item => {
-          const style = this.segmentStyle(item.label);
-          return style ? this.theme.fg(style.color, item.rendered) : item.rendered;
-        })
-        .join(this.theme.fg("dim", " | ")))
-      .flatMap(line => wrapLine(line, width));
+    const separator = this.theme.fg("dim", SEGMENT_SEPARATOR);
+    const colorize = (label: string, text: string) => this.theme.fg(SEGMENT_STYLES[label].color, text);
+    return groups.flatMap(group => packSegments(group, width)).flatMap(row => {
+      const [first] = row;
+      if (row.length === 1 && Bun.stringWidth(first.rendered) > width) {
+        return wrapLine(first.rendered, width).map(line => colorize(first.label, line));
+      }
+      return [row.map(item => colorize(item.label, item.rendered)).join(separator)];
+    });
   }
 }
 export default function registerFullStatusWidget(pi: MinimalPi): void {
   let tui: Tui | undefined;
-  let gitState: GitState | undefined;
-  let renderTimer: ReturnType<typeof setInterval> | undefined;
-  let gitRefreshTimer: ReturnType<typeof setInterval> | undefined;
-  let gitReadInFlight = false;
-  let lastGitReadAt = 0;
+  let stopSession: (() => void) | undefined;
   const ACTIVE_GIT_INTERVAL_MS = 5_000;
   const IDLE_GIT_INTERVAL_MS = 20_000;
   let runtimeState: RuntimeState = { status: "idle", statusSince: Date.now(), turnIndex: 0 };
@@ -545,28 +618,38 @@ export default function registerFullStatusWidget(pi: MinimalPi): void {
     requestRender();
   }
 
-  async function refreshGit(cwd: string): Promise<void> {
-    if (gitReadInFlight) return;
-    // `git status` costs 30-60ms on a large repo; while nothing is running there
-    // is no reason to pay that every 5s.
-    const interval = runtimeState.status === "idle" ? IDLE_GIT_INTERVAL_MS : ACTIVE_GIT_INTERVAL_MS;
-    if (Date.now() - lastGitReadAt < interval) return;
-    gitReadInFlight = true;
-    try {
-      gitState = await readGitState(cwd);
-      lastGitReadAt = Date.now();
-    } finally {
-      gitReadInFlight = false;
-      requestRender();
-    }
+  function shutdown(): void {
+    stopSession?.();
+    stopSession = undefined;
+    tui = undefined;
   }
 
-  async function install(_event: unknown, context: ExtensionContext): Promise<void> {
+  function install(_event: unknown, context: ExtensionContext): void {
+    shutdown();
     if (context.mode !== "tui") return;
     const startedAt = Date.now();
-    lastGitReadAt = 0;
-    runtimeState = { status: "idle", statusSince: startedAt, turnIndex: 0 };
+    const runtime: RuntimeState = { status: "idle", statusSince: startedAt, turnIndex: 0 };
+    runtimeState = runtime;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let gitState: GitState | undefined;
+    let gitReadInFlight = false;
+    let lastGitReadAt = -Infinity;
+
+    async function refreshGit(): Promise<void> {
+      const interval = runtime.status === "idle" ? IDLE_GIT_INTERVAL_MS : ACTIVE_GIT_INTERVAL_MS;
+      if (signal.aborted || gitReadInFlight || performance.now() - lastGitReadAt < interval) return;
+      gitReadInFlight = true;
+      const state = await readGitState(context.cwd, signal);
+      if (signal.aborted) return;
+      gitReadInFlight = false;
+      lastGitReadAt = performance.now();
+      gitState = state;
+      requestRender();
+    }
+
     context.ui.setWidget("full-status", (nextTui, theme) => {
+      if (signal.aborted) return { render: () => [] };
       tui = nextTui;
       return new FullStatusWidget(
         context,
@@ -575,17 +658,21 @@ export default function registerFullStatusWidget(pi: MinimalPi): void {
         () => pi.getActiveTools?.(),
         startedAt,
         () => gitState,
-        runtimeState,
+        runtime,
         resolveTheme(theme),
       );
     }, { placement: "aboveEditor" });
-    clearInterval(renderTimer);
-    clearInterval(gitRefreshTimer);
-    renderTimer = setInterval(requestRender, 1_000);
-    gitRefreshTimer = setInterval(() => void refreshGit(context.cwd), 5_000);
-    unrefTimer(renderTimer);
-    unrefTimer(gitRefreshTimer);
-    await refreshGit(context.cwd);
+    const timer = setInterval(() => {
+      if (signal.aborted) return;
+      requestRender();
+      void refreshGit();
+    }, 1_000);
+    unrefTimer(timer);
+    stopSession = () => {
+      clearInterval(timer);
+      controller.abort();
+    };
+    void refreshGit();
   }
 
   function refresh(_event: unknown, context: ExtensionContext): void {
@@ -605,7 +692,8 @@ export default function registerFullStatusWidget(pi: MinimalPi): void {
 
   function onTurnStart(event: unknown, context: ExtensionContext): void {
     if (context.mode !== "tui") return;
-    if (isRecord(event) && typeof event.turnIndex === "number") runtimeState.turnIndex = event.turnIndex + 1;
+    const index = isRecord(event) ? integerCount(event.turnIndex) : undefined;
+    if (index !== undefined && index < Number.MAX_SAFE_INTEGER) runtimeState.turnIndex = index + 1;
     setRuntimeStatus("thinking");
   }
 
@@ -634,8 +722,10 @@ export default function registerFullStatusWidget(pi: MinimalPi): void {
 
   function onRetryStart(event: unknown, context: ExtensionContext): void {
     if (context.mode !== "tui") return;
-    runtimeState.retryAttempt = isRecord(event) && typeof event.attempt === "number" ? event.attempt : undefined;
-    runtimeState.retryMaxAttempts = isRecord(event) && typeof event.maxAttempts === "number" ? event.maxAttempts : undefined;
+    const attempt = isRecord(event) ? integerCount(event.attempt) : undefined;
+    const maxAttempts = isRecord(event) ? integerCount(event.maxAttempts) : undefined;
+    runtimeState.retryAttempt = attempt && maxAttempts && attempt <= maxAttempts ? attempt : undefined;
+    runtimeState.retryMaxAttempts = maxAttempts;
     setRuntimeStatus("retrying");
   }
 
@@ -666,11 +756,5 @@ export default function registerFullStatusWidget(pi: MinimalPi): void {
   pi.on("auto_retry_start", onRetryStart);
   pi.on("auto_retry_end", onRetryEnd);
   pi.on("message_end", refresh);
-  pi.on("session_shutdown", () => {
-    clearInterval(renderTimer);
-    clearInterval(gitRefreshTimer);
-    renderTimer = undefined;
-    gitRefreshTimer = undefined;
-    tui = undefined;
-  });
+  pi.on("session_shutdown", shutdown);
 }
