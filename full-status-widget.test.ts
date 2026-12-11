@@ -214,6 +214,33 @@ test("replaces and disposes session polling, cancels old Git, and backs off whil
   }
 });
 
+test("reinstalls the widget when the host switches session without session_start", () => {
+  type Handler = Parameters<Parameters<typeof register>[0]["on"]>[1];
+  type Factory = Parameters<Context["ui"]["setWidget"]>[1];
+  const events = new Map<string, Handler>();
+  const views: Factory[] = [];
+  const spawn = spyOn(Bun, "spawn").mockImplementation((() => ({ stdout: "", exited: Promise.resolve(128) })) as unknown as typeof Bun.spawn);
+  const tui = { requestRender() {} };
+  try {
+    register({ on: (event, handler) => { events.set(event, handler); }, getThinkingLevel: () => undefined });
+    const emit = (event: string, data?: unknown) => events.get(event)!(data, context({ ui: { setWidget(_key, factory) { views.push(factory); } } }));
+    emit("session_start");
+    expect(views).toHaveLength(1);
+    const first = views[0];
+    for (const event of ["session_switch", "session_branch", "session_tree"]) {
+      emit(event, { reason: "new" });
+      const current = views.at(-1)!;
+      expect(current).not.toBe(first);
+      expect(renderText(current(tui, undefined))).toContain("Model:openai/example-model");
+    }
+    expect(views).toHaveLength(4);
+    expect(renderText(first(tui, undefined))).toBe("");
+    emit("session_shutdown");
+  } finally {
+    spawn.mockRestore();
+  }
+});
+
 describe("mode and agent segments", () => {
   test("formats active and paused modes, and stays empty when inactive", () => {
     expect(formatModes({ plan: "active", goal: "inactive", vibe: "inactive", loop: "paused" })).toBe("plan+loop:paused");

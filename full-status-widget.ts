@@ -742,7 +742,8 @@ export default function registerFullStatusWidget(pi: MinimalPi): void {
     setRuntimeStatus("waiting");
   }
 
-  pi.on("session_start", install);
+  // OMP switches session in-process (/new, /resume, /fork) without emitting session_start.
+  for (const event of ["session_start", "session_switch", "session_branch", "session_tree"]) pi.on(event, install);
   pi.on("model_select", refresh);
   pi.on("thinking_level_select", refresh);
   pi.on("agent_start", onAgentStart);
